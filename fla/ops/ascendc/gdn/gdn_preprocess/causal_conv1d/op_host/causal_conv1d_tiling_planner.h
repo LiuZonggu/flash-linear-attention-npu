@@ -27,26 +27,29 @@ inline int64_t ComputeFnUbLimitedBaseDim(uint64_t ubSize);
 inline DimTileChoice ChooseCanonicalUpdateBaseDimChoice(gert::TilingContext *context, int64_t batch, int64_t dim,
                                                         uint32_t coreNum, uint64_t ubSize)
 {
-    const int64_t candidates[] = {4096, 2048, 1024, 768, 512};
-    const int64_t ubLimitedBaseDim = ComputeFnUbLimitedBaseDim(ubSize);
+    // Candidates are multiples of the canonical 768/512 tile widths (768 and
+    // 512 themselves included) and must fit both the platform UB budget and the
+    // update template's compile-time tile stride, which mirrors op_kernel
+    // MAX_BLOCK_DIM and does not follow tilingData->baseDim.
+    constexpr int64_t kCandidateStepA = 768;
+    constexpr int64_t kCandidateStepB = 512;
+    constexpr int64_t kUpdateTileStride = 4096;
+    const int64_t maxBaseDim = std::min(ComputeFnUbLimitedBaseDim(ubSize), kUpdateTileStride);
 
     auto chooseOnce = [&](bool requireExactDiv) -> DimTileChoice {
         DimTileChoice bestOver;
         int64_t bestOverGap = std::numeric_limits<int64_t>::max();
         DimTileChoice bestUnder;
 
-        for (int64_t baseDim : candidates) {
-            if (baseDim <= 0 || baseDim > ubLimitedBaseDim) {
-                continue;
-            }
+        auto consider = [&](int64_t baseDim) {
             if (requireExactDiv && (dim % baseDim != 0)) {
-                continue;
+                return;
             }
 
             const int64_t baseDimCnt = requireExactDiv ? (dim / baseDim) : CeilDivInt64(dim, baseDim);
             const int64_t gridSize = batch * baseDimCnt;
             if (gridSize <= 0) {
-                continue;
+                return;
             }
 
             OP_LOGD(context,
@@ -62,6 +65,28 @@ inline DimTileChoice ChooseCanonicalUpdateBaseDimChoice(gert::TilingContext *con
                        (gridSize == bestUnder.gridSize && baseDim < bestUnder.baseDim)) {
                 bestUnder = {baseDim, baseDimCnt, gridSize};
             }
+        };
+
+        // Walk both multiple families in descending order so the widest tile
+        // wins when two candidates yield the same grid size.
+        int64_t multipleA = AlignDownInt64(maxBaseDim, kCandidateStepA);
+        int64_t multipleB = AlignDownInt64(maxBaseDim, kCandidateStepB);
+        int64_t prevBaseDim = 0;
+        while (multipleA >= kCandidateStepA || multipleB >= kCandidateStepB) {
+            int64_t baseDim = 0;
+            if (multipleA >= multipleB) {
+                baseDim = multipleA;
+                multipleA -= kCandidateStepA;
+            } else {
+                baseDim = multipleB;
+                multipleB -= kCandidateStepB;
+            }
+            // Skip values owned by both families (common multiples like 1536).
+            if (baseDim == prevBaseDim) {
+                continue;
+            }
+            prevBaseDim = baseDim;
+            consider(baseDim);
         }
 
         return (bestOver.baseDim != 0) ? bestOver : bestUnder;
