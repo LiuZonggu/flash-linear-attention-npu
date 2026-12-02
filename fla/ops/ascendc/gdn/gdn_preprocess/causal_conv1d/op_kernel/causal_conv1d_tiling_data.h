@@ -32,7 +32,7 @@ inline constexpr int32_t kBytesPerElem =
 // runtime value; host caps candidates at the widest tier fitting the UB budget
 // and then selects the narrowest tier that covers the chosen tile.
 inline constexpr int32_t kUpdateStrideTierCnt = 3;
-inline constexpr int32_t kUpdateStrideTiers[kUpdateStrideTierCnt] = {4096, 5120, 5376};
+inline constexpr int32_t kUpdateStrideTiers[kUpdateStrideTierCnt] = {4096, 5120, 8192};
 
 struct CausalConv1dTilingData {
 
