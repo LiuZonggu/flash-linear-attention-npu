@@ -16,32 +16,26 @@
 #define CAUSAL_CONV1D_COMMON_H
 
 #include "kernel_operator.h"
+#include "causal_conv1d_tiling_data.h"
 
 namespace NsCausalConv1dCommon {
 
-constexpr int32_t MAX_WIDTH = 4;
-// Absolute upper bound accepted from tiling; the FN per-core tile stride is
-// dynamic (tilingData->baseDim) and sized from the platform UB capacity.
-// UPDATE keeps the historical fixed stride so its hot path stays const-folded.
-constexpr int32_t MAX_TILE_STEP = 16384;
-constexpr int32_t MAX_BLOCK_DIM = 4096;
+constexpr int32_t MAX_WIDTH = kMaxWidth;
 constexpr int32_t TILE_STEP_ALIGN = 16;
-
-constexpr int32_t RING_SLOTS = 5;
 
 __aicore__ inline int32_t SlotCurr(int32_t t)
 {
-    return (t + 3) % RING_SLOTS;
+    return (t + 3) % kRingSlotCnt;
 }
 
 __aicore__ inline int32_t SlotHist(int32_t t, int32_t i)
 {
-    return (t + 3 - i) % RING_SLOTS;
+    return (t + 3 - i) % kRingSlotCnt;
 }
 
 __aicore__ inline int32_t SlotPrefetch(int32_t t)
 {
-    return (t + 4) % RING_SLOTS;
+    return (t + 4) % kRingSlotCnt;
 }
 
 struct CalcBufLayout {

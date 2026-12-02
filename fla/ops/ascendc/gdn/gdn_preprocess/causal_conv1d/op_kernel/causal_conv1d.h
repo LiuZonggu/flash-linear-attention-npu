@@ -31,8 +31,8 @@ namespace NsCausalConv1d {
 using namespace AscendC;
 using namespace NsCausalConv1dCommon;
 
-#define CAUSAL_CONV1D_TEMPLATE_ARGS typename T, uint32_t runModeKey, uint32_t widthKey, uint32_t fnPlanKey
-#define CAUSAL_CONV1D_CLASS CausalConv1d<T, runModeKey, widthKey, fnPlanKey>
+#define CAUSAL_CONV1D_TEMPLATE_ARGS typename T, uint32_t runModeKey, uint32_t widthKey, uint32_t strideKey
+#define CAUSAL_CONV1D_CLASS CausalConv1d<T, runModeKey, widthKey, strideKey>
 
 enum SeqTaskWindowMode : int32_t {
     SEQ_TASK_WINDOW_MODE_VARLEN = 0,
@@ -72,7 +72,7 @@ __aicore__ inline SeqTaskWindow BuildSeqTaskWindowVarlen(int32_t startVal, int32
 __aicore__ inline int32_t RetreatRingSlot(int32_t slot, int32_t delta)
 {
     int32_t prev = slot - delta;
-    return (prev >= 0) ? prev : (prev + RING_SLOTS);
+    return (prev >= 0) ? prev : (prev + kRingSlotCnt);
 }
 
 __aicore__ inline SeqTaskWindow BuildSeqTaskWindowBatch(int32_t seq, int32_t seqLen)
@@ -115,11 +115,13 @@ public:
 protected:
     static constexpr bool kIsUpdateMode = (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE);
     static constexpr int32_t kTemplateWidth = DecodeWidthTplKey(widthKey);
+    static_assert(strideKey < static_cast<uint32_t>(kUpdateStrideTierCnt), "invalid update stride tier");
+    static constexpr int32_t kUpdateStride = kUpdateStrideTiers[strideKey];
     static constexpr bool kHasCompileTimeWidth =
         (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_FN) && (kTemplateWidth >= 2) && (kTemplateWidth <= MAX_WIDTH);
-    static constexpr FnExecutionPlan kFnExecutionPlan = static_cast<FnExecutionPlan>(fnPlanKey);
 
     __aicore__ inline void ResetRuntimeState(const CausalConv1dTilingData *tilingData);
+    __aicore__ inline int32_t ResolveTileStep(const CausalConv1dTilingData *tilingData) const;
     __aicore__ inline void InitSharedBuffersAndEvents();
     __aicore__ inline void LoadWeightAndBias(int32_t channelStart, int32_t baseDim);
     __aicore__ inline void InitRing(int32_t cacheIdx, bool hasInit, int32_t stateTokenOffset, int32_t start,
@@ -178,7 +180,6 @@ protected:
     __aicore__ inline bool HasActivation() const;
     __aicore__ inline bool HasBias() const;
     __aicore__ inline bool HasConvStates() const;
-    __aicore__ inline bool IsUpdateMode() const;
     __aicore__ inline bool IsFnRollingFastPathEnabled() const;
     __aicore__ inline bool HasExplicitFnTokenSeqRanges() const;
     __aicore__ inline bool IsUpdateSpecDecodingEnabled() const;
@@ -191,7 +192,7 @@ protected:
 
     TEventID weightBiasMte2ToVEvent_;
     TEventID stateMte2ToVEvent_;
-    TEventID inputMte2ToVEvent_[RING_SLOTS];
+    TEventID inputMte2ToVEvent_[kRingSlotCnt];
     TEventID inputVToMte2Event_;
     TEventID rollingPairVToMte2Event_[2];
     TEventID outMte3ToVEvent_[2];
@@ -231,28 +232,41 @@ protected:
     __aicore__ inline int32_t TileStep() const
     {
         if constexpr (kIsUpdateMode) {
-            return MAX_BLOCK_DIM;
+            return kUpdateStride;
         }
         return tileStep_;
     }
 };
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline int32_t CAUSAL_CONV1D_CLASS::ResolveTileStep(const CausalConv1dTilingData *tilingData) const
+{
+    int32_t step = (tilingData != nullptr) ? static_cast<int32_t>(tilingData->baseDim) : 0;
+    if (step <= 0) {
+        step = TILE_STEP_ALIGN;
+    }
+    // Update buffers are indexed with the compile-time stride; clamp to it so
+    // an out-of-contract tiling degrades to the Process() guard instead of
+    // writing past the UB buffers.
+    if constexpr (kIsUpdateMode) {
+        step = (step < kUpdateStride) ? step : kUpdateStride;
+    }
+    return step;
+}
+
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::ResetRuntimeState(const CausalConv1dTilingData *tilingData)
 {
     tilingData_ = tilingData;
-    tileStep_ = (tilingData != nullptr) ? static_cast<int32_t>(tilingData->baseDim) : 0;
-    if (tileStep_ <= 0) {
-        tileStep_ = TILE_STEP_ALIGN;
-    }
+    tileStep_ = ResolveTileStep(tilingData);
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::InitSharedBuffersAndEvents()
 {
-    pipe.InitBuffer(inBuf, RING_SLOTS * TileStep() * sizeof(T));
-    pipe.InitBuffer(outBuf, 2 * TileStep() * sizeof(T));
-    pipe.InitBuffer(calcBuf, (MAX_WIDTH + 4) * TileStep() * sizeof(float));
+    pipe.InitBuffer(inBuf, kRingSlotCnt * TileStep() * sizeof(T));
+    pipe.InitBuffer(outBuf, kOutSlotCnt * TileStep() * sizeof(T));
+    pipe.InitBuffer(calcBuf, kCalcSlotCnt * TileStep() * sizeof(float));
     AllocEvents();
 }
 
@@ -261,7 +275,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::AllocEvents()
 {
     weightBiasMte2ToVEvent_ = GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>();
     stateMte2ToVEvent_ = GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>();
-    for (int32_t i = 0; i < RING_SLOTS; ++i) {
+    for (int32_t i = 0; i < kRingSlotCnt; ++i) {
         inputMte2ToVEvent_[i] = GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>();
     }
     inputVToMte2Event_ = GetTPipePtr()->AllocEventID<HardEvent::V_MTE2>();
@@ -291,7 +305,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ReleaseEvents()
 {
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(weightBiasMte2ToVEvent_);
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(stateMte2ToVEvent_);
-    for (int32_t i = 0; i < RING_SLOTS; ++i) {
+    for (int32_t i = 0; i < kRingSlotCnt; ++i) {
         GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(inputMte2ToVEvent_[i]);
     }
     GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE2>(inputVToMte2Event_);
@@ -1223,7 +1237,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessDefaultByWindowMode()
     const uint32_t blockIdx = GetBlockIdx();
     const uint32_t blockNum = GetBlockNum();
 
-    if (baseDim <= 0 || baseDimCnt <= 0 || baseDim > MAX_TILE_STEP || width < 2 || width > MAX_WIDTH) {
+    if (baseDim <= 0 || baseDimCnt <= 0 || baseDim > TileStep() || width < 2 || width > MAX_WIDTH) {
         ReleaseEvents();
         return;
     }
@@ -1303,16 +1317,9 @@ __aicore__ inline bool CAUSAL_CONV1D_CLASS::HasConvStates() const
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
-__aicore__ inline bool CAUSAL_CONV1D_CLASS::IsUpdateMode() const
-{
-    return kIsUpdateMode;
-}
-
-template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline bool CAUSAL_CONV1D_CLASS::IsFnRollingFastPathEnabled() const
 {
-    return !kIsUpdateMode && (tilingData_ != nullptr) && (kFnExecutionPlan != FN_EXECUTION_PLAN_INVALID) &&
-           (tilingData_->hasNumAcceptedTokens == 0) && !HasBias();
+    return !kIsUpdateMode && (tilingData_ != nullptr) && (tilingData_->hasNumAcceptedTokens == 0) && !HasBias();
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>

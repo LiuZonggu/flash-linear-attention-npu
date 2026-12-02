@@ -22,19 +22,41 @@ namespace optiling::causal_conv1d_host {
 
 using namespace Ops::Transformer::OpTiling;
 
-inline int64_t ComputeFnUbLimitedBaseDim(uint64_t ubSize);
+inline int64_t ComputeUbLimitedBaseDim(uint64_t ubSize);
+
+// Widest update stride tier whose UB footprint fits the platform budget; the
+// tile candidates are capped by this tier.
+inline int64_t ChooseUpdateStrideCapTier(uint64_t ubSize)
+{
+    const int64_t ubLimitedBaseDim = ComputeUbLimitedBaseDim(ubSize);
+    int64_t tier = 0;
+    for (int64_t i = 0; i < kUpdateStrideTierCnt; ++i) {
+        if (static_cast<int64_t>(kUpdateStrideTiers[i]) <= ubLimitedBaseDim) {
+            tier = i;
+        }
+    }
+    return tier;
+}
+
+// Narrowest tier whose compile-time stride covers the selected tile, so the UB
+// footprint stays at the historical 4096 stride whenever it is sufficient.
+inline int64_t ChooseUpdateStrideTier(int64_t baseDim)
+{
+    for (int64_t i = 0; i < kUpdateStrideTierCnt; ++i) {
+        if (static_cast<int64_t>(kUpdateStrideTiers[i]) >= baseDim) {
+            return i;
+        }
+    }
+    return kUpdateStrideTierCnt - 1;
+}
 
 inline DimTileChoice ChooseCanonicalUpdateBaseDimChoice(gert::TilingContext *context, int64_t batch, int64_t dim,
-                                                        uint32_t coreNum, uint64_t ubSize)
+                                                        uint32_t coreNum, uint64_t ubSize, int64_t tileStride)
 {
-    // Candidates are multiples of the canonical 768/512 tile widths (768 and
-    // 512 themselves included) and must fit both the platform UB budget and the
-    // update template's compile-time tile stride, which mirrors op_kernel
-    // MAX_BLOCK_DIM and does not follow tilingData->baseDim.
-    constexpr int64_t kCandidateStepA = 768;
-    constexpr int64_t kCandidateStepB = 512;
-    constexpr int64_t kUpdateTileStride = 4096;
-    const int64_t maxBaseDim = std::min(ComputeFnUbLimitedBaseDim(ubSize), kUpdateTileStride);
+    // Candidates are the canonical 768/512 tile widths and their multiples,
+    // i.e. 256*k with k even or a multiple of 3, capped by both the platform UB
+    // budget and the compile-time tile stride of the selected update instance.
+    const int64_t maxBaseDim = std::min<int64_t>(ComputeUbLimitedBaseDim(ubSize), tileStride);
 
     auto chooseOnce = [&](bool requireExactDiv) -> DimTileChoice {
         DimTileChoice bestOver;
@@ -67,26 +89,13 @@ inline DimTileChoice ChooseCanonicalUpdateBaseDimChoice(gert::TilingContext *con
             }
         };
 
-        // Walk both multiple families in descending order so the widest tile
-        // wins when two candidates yield the same grid size.
-        int64_t multipleA = AlignDownInt64(maxBaseDim, kCandidateStepA);
-        int64_t multipleB = AlignDownInt64(maxBaseDim, kCandidateStepB);
-        int64_t prevBaseDim = 0;
-        while (multipleA >= kCandidateStepA || multipleB >= kCandidateStepB) {
-            int64_t baseDim = 0;
-            if (multipleA >= multipleB) {
-                baseDim = multipleA;
-                multipleA -= kCandidateStepA;
-            } else {
-                baseDim = multipleB;
-                multipleB -= kCandidateStepB;
-            }
-            // Skip values owned by both families (common multiples like 1536).
-            if (baseDim == prevBaseDim) {
+        // Descending k keeps the widest tile first when two candidates yield
+        // the same grid size and visits each common multiple exactly once.
+        for (int64_t k = maxBaseDim / 256; k >= 2; --k) {
+            if ((k % 2) != 0 && (k % 3) != 0) {
                 continue;
             }
-            prevBaseDim = baseDim;
-            consider(baseDim);
+            consider(256 * k);
         }
 
         return (bestOver.baseDim != 0) ? bestOver : bestUnder;
@@ -101,32 +110,31 @@ inline DimTileChoice ChooseCanonicalUpdateBaseDimChoice(gert::TilingContext *con
     return result;
 }
 
-inline int64_t ResolveFnTokenCoreBudget(int64_t baseDimCnt, FnExecutionPlan fnExecutionPlan, uint32_t coreNum)
+inline int64_t ResolveFnTokenCoreBudget(int64_t baseDimCnt, uint32_t coreNum)
 {
-    if (baseDimCnt <= 0 || coreNum == 0 || fnExecutionPlan == FN_EXECUTION_PLAN_INVALID) {
+    if (baseDimCnt <= 0 || coreNum == 0) {
         return 0;
     }
 
+    // baseDimCnt > 1 means the dim range is column-split and token tiles share
+    // the cores with the column tiles; a single column tile owns every core.
     int64_t tokenCoreBudget = static_cast<int64_t>(coreNum);
-    if (fnExecutionPlan == FN_EXECUTION_PLAN_CUTBSD) {
+    if (baseDimCnt > 1) {
         tokenCoreBudget = std::max<int64_t>(1, tokenCoreBudget / baseDimCnt);
     }
     return tokenCoreBudget;
 }
 
-inline VarlenTokenTileChoice ChooseFnTokenBlockChoice(int64_t cuSeqlen, int64_t baseDimCnt,
-                                                      FnExecutionPlan fnExecutionPlan, uint32_t coreNum);
+inline VarlenTokenTileChoice ChooseFnTokenBlockChoice(int64_t cuSeqlen, int64_t baseDimCnt, uint32_t coreNum);
 
-inline int64_t ComputeFnUbLimitedBaseDim(uint64_t ubSize)
+inline int64_t ComputeUbLimitedBaseDim(uint64_t ubSize)
 {
     if (ubSize <= static_cast<uint64_t>(FN_UB_RESERVED_BYTES)) {
         return 0;
     }
 
-    const int64_t bytesPerElem = (RING_SLOT_CNT * BF16_FP16_ELEM_BYTES) + (FN_OUT_SLOT_CNT * BF16_FP16_ELEM_BYTES) +
-                                 (FN_CALC_FP32_SLOT_CNT * static_cast<int64_t>(sizeof(float)));
     const int64_t budgetBytes = static_cast<int64_t>(ubSize) - FN_UB_RESERVED_BYTES;
-    return AlignDownInt64(budgetBytes / bytesPerElem, DIM_ALIGN_ELEMS);
+    return AlignDownInt64(budgetBytes / kBytesPerElem, DIM_ALIGN_ELEMS);
 }
 
 inline DimTileChoice ChooseFnTokenFirstBaseDimChoice(int64_t dim, int64_t maxBaseDim)
@@ -144,7 +152,7 @@ inline DimTileChoice ChooseFnTokenDimCoSplitBaseDimChoice(gert::TilingContext *c
         return {};
     }
 
-    const int64_t ubLimitedBaseDim = ComputeFnUbLimitedBaseDim(ubSize);
+    const int64_t ubLimitedBaseDim = ComputeUbLimitedBaseDim(ubSize);
     if (ubLimitedBaseDim <= 0) {
         OP_LOGD(context, "FnDimCoSplit: UB budget is too small to form a valid baseDim.");
         return {};
@@ -201,25 +209,6 @@ inline DimTileChoice ChooseFnTokenDimCoSplitBaseDimChoice(gert::TilingContext *c
     return result;
 }
 
-inline TokenCoreMappingChoice BuildFnTokenCoreMappingChoice(int64_t tokenBlockCnt, int64_t baseDimCnt,
-                                                            FnExecutionPlan fnExecutionPlan, uint32_t coreNum)
-{
-    TokenCoreMappingChoice mapping;
-    mapping.tokenCoreBudget = ResolveFnTokenCoreBudget(baseDimCnt, fnExecutionPlan, coreNum);
-    if (tokenBlockCnt <= 0 || mapping.tokenCoreBudget <= 0 || baseDimCnt <= 0) {
-        return mapping;
-    }
-
-    mapping.tokenBlocksPerCore = CeilDivInt64(tokenBlockCnt, mapping.tokenCoreBudget);
-    mapping.tokenCoreTailCnt =
-        tokenBlockCnt - (std::max<int64_t>(0, mapping.tokenBlocksPerCore - 1) * mapping.tokenCoreBudget);
-    if (mapping.tokenCoreTailCnt <= 0) {
-        mapping.tokenCoreTailCnt = mapping.tokenCoreBudget;
-    }
-    mapping.blockDim = mapping.tokenCoreBudget * baseDimCnt;
-    return mapping;
-}
-
 inline FnTokenSeqRangePlan BuildFnTokenSeqRangePlan(const int64_t *qslData, int64_t batch, int64_t tokenBlockSize,
                                                     int64_t tokenBlockCnt)
 {
@@ -254,12 +243,11 @@ inline FnTokenSeqRangePlan BuildFnTokenSeqRangePlan(const int64_t *qslData, int6
 inline VarlenTokenTileChoice ChooseUnifiedFnTokenBlockPlan(gert::TilingContext *context,
                                                            const CausalConv1dTilingData &tiling,
                                                            const DimTileChoice &baseDimChoice,
-                                                           FnExecutionPlan fnExecutionPlan,
                                                            uint32_t coreNum)
 {
     VarlenTokenTileChoice tokenBlockChoice;
     if ((tiling.inputMode != 0 && tiling.inputMode != 1) || tiling.batch <= 0 || tiling.cuSeqlen <= 0 ||
-        baseDimChoice.baseDimCnt <= 0 || coreNum == 0 || fnExecutionPlan == FN_EXECUTION_PLAN_INVALID) {
+        baseDimChoice.baseDimCnt <= 0 || coreNum == 0) {
         return tokenBlockChoice;
     }
     if (tiling.hasNumAcceptedTokens != 0) {
@@ -267,21 +255,20 @@ inline VarlenTokenTileChoice ChooseUnifiedFnTokenBlockPlan(gert::TilingContext *
         return tokenBlockChoice;
     }
 
-    tokenBlockChoice = ChooseFnTokenBlockChoice(tiling.cuSeqlen, baseDimChoice.baseDimCnt, fnExecutionPlan, coreNum);
+    tokenBlockChoice = ChooseFnTokenBlockChoice(tiling.cuSeqlen, baseDimChoice.baseDimCnt, coreNum);
 
     OP_LOGD(context,
-            "FnTokenTile(plan=%ld): cuSeqlen[%ld], baseDimCnt[%ld], tokenBlockSize[%ld], "
+            "FnTokenTile: cuSeqlen[%ld], baseDimCnt[%ld], tokenBlockSize[%ld], "
             "tokenBlockCnt[%ld], gridSize[%ld].",
-            static_cast<int64_t>(fnExecutionPlan), tiling.cuSeqlen, baseDimChoice.baseDimCnt,
+            tiling.cuSeqlen, baseDimChoice.baseDimCnt,
             tokenBlockChoice.tokenBlockSize, tokenBlockChoice.tokenBlockCnt, tokenBlockChoice.gridSize);
     return tokenBlockChoice;
 }
 
-inline VarlenTokenTileChoice ChooseFnTokenBlockChoice(int64_t cuSeqlen, int64_t baseDimCnt,
-                                                      FnExecutionPlan fnExecutionPlan, uint32_t coreNum)
+inline VarlenTokenTileChoice ChooseFnTokenBlockChoice(int64_t cuSeqlen, int64_t baseDimCnt, uint32_t coreNum)
 {
     VarlenTokenTileChoice tokenBlockChoice;
-    const int64_t tokenCoreBudget = ResolveFnTokenCoreBudget(baseDimCnt, fnExecutionPlan, coreNum);
+    const int64_t tokenCoreBudget = ResolveFnTokenCoreBudget(baseDimCnt, coreNum);
     if (cuSeqlen <= 0 || tokenCoreBudget <= 0) {
         return tokenBlockChoice;
     }
@@ -306,18 +293,14 @@ inline FnHostPlan ChooseFnHostPlan(gert::TilingContext *context, const CausalCon
     // The per-core tile stride is sized from the platform UB capacity, so the
     // single-column fast path is available up to that dynamic limit instead of
     // a fixed 4096.
-    const int64_t maxBaseDim = ComputeFnUbLimitedBaseDim(ubSize);
+    const int64_t maxBaseDim = ComputeUbLimitedBaseDim(ubSize);
     if (maxBaseDim <= 0) {
         return plan;
     }
 
     if (tiling.dim <= maxBaseDim) {
-        plan.caseKind = FN_TILING_CASE_TOKEN_FIRST;
-        plan.executionPlan = FN_EXECUTION_PLAN_CUTBS;
         plan.baseDimChoice = ChooseFnTokenFirstBaseDimChoice(tiling.dim, maxBaseDim);
     } else {
-        plan.caseKind = FN_TILING_CASE_TOKEN_DIM_CO_SPLIT;
-        plan.executionPlan = FN_EXECUTION_PLAN_CUTBSD;
         plan.baseDimChoice = ChooseFnTokenDimCoSplitBaseDimChoice(context, tiling.dim, ubSize, coreNum);
     }
 
@@ -326,20 +309,10 @@ inline FnHostPlan ChooseFnHostPlan(gert::TilingContext *context, const CausalCon
     }
 
     plan.baseDimChoice.gridSize = tiling.batch * plan.baseDimChoice.baseDimCnt;
-    plan.tokenBlockChoice =
-        ChooseUnifiedFnTokenBlockPlan(context, tiling, plan.baseDimChoice, plan.executionPlan, coreNum);
+    plan.tokenBlockChoice = ChooseUnifiedFnTokenBlockPlan(context, tiling, plan.baseDimChoice, coreNum);
     if (!plan.tokenBlockChoice.enabled || plan.tokenBlockChoice.tokenBlockSize <= 0 ||
         plan.tokenBlockChoice.tokenBlockCnt <= 0 || plan.tokenBlockChoice.gridSize <= 0) {
         return {};
-    }
-
-    plan.tokenCoreMapping = BuildFnTokenCoreMappingChoice(plan.tokenBlockChoice.tokenBlockCnt,
-                                                          plan.baseDimChoice.baseDimCnt, plan.executionPlan, coreNum);
-    if (plan.tokenCoreMapping.tokenCoreBudget <= 0 || plan.tokenCoreMapping.blockDim <= 0) {
-        return {};
-    }
-    if (plan.tokenCoreMapping.blockDim > static_cast<int64_t>(coreNum)) {
-        plan.tokenCoreMapping.blockDim = static_cast<int64_t>(coreNum);
     }
     return plan;
 }

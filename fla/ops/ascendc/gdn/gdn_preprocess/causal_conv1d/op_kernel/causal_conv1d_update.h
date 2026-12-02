@@ -19,10 +19,9 @@
 
 namespace NsCausalConv1d {
 
-template <typename T>
+template <typename T, uint32_t strideKey>
 class CausalConv1dUpdate
-    : public CausalConv1d<T, CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE, CAUSAL_CONV1D_TPL_WIDTH_RUNTIME,
-                          CAUSAL_CONV1D_TPL_FN_PLAN_INVALID> {
+    : public CausalConv1d<T, CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE, CAUSAL_CONV1D_TPL_WIDTH_RUNTIME, strideKey> {
 public:
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates, GM_ADDR queryStartLoc,
                                 GM_ADDR convStateIndices, GM_ADDR, GM_ADDR numAcceptedTokens, GM_ADDR y,
@@ -51,7 +50,7 @@ public:
         const int32_t baseDimCnt = static_cast<int32_t>(tilingData->baseDimCnt);
         const int32_t width = static_cast<int32_t>(tilingData->width);
         const int32_t baseDim = static_cast<int32_t>(tilingData->baseDim);
-        if (baseDim <= 0 || baseDimCnt <= 0 || baseDim > MAX_TILE_STEP || width < 2 || width > MAX_WIDTH || dim <= 0 ||
+        if (baseDim <= 0 || baseDimCnt <= 0 || baseDim > this->TileStep() || width < 2 || width > MAX_WIDTH || dim <= 0 ||
             tilingData->batch <= 0) {
             this->ReleaseEvents();
             return;
@@ -62,14 +61,14 @@ public:
     }
 };
 
-template <typename T>
+template <typename T, uint32_t strideKey>
 __aicore__ inline void RunCausalConv1dUpdate(GM_ADDR x, GM_ADDR weight, GM_ADDR bias, GM_ADDR convStates,
                                              GM_ADDR queryStartLoc, GM_ADDR convStateIndices,
                                              GM_ADDR hasInitialState, GM_ADDR numAcceptedTokens, GM_ADDR y,
                                              GM_ADDR workspace,
                                              const CausalConv1dTilingData *tilingData)
 {
-    CausalConv1dUpdate<T> op;
+    CausalConv1dUpdate<T, strideKey> op;
     op.Init(x, weight, bias, convStates, queryStartLoc, convStateIndices, hasInitialState, numAcceptedTokens, y,
             workspace, tilingData);
     op.Process();

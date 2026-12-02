@@ -17,22 +17,22 @@
 
 #include <cstdint>
 
-enum FnExecutionPlan : int64_t {
-    FN_EXECUTION_PLAN_INVALID = 0,
-    FN_EXECUTION_PLAN_CUTBS = 1,
-    FN_EXECUTION_PLAN_CUTBSD = 2,
-};
-
-inline constexpr int64_t ResolveFnExecutionPlan(int64_t baseDimCnt)
-{
-    if (baseDimCnt <= 0) {
-        return FN_EXECUTION_PLAN_INVALID;
-    }
-    if (baseDimCnt <= 1) {
-        return FN_EXECUTION_PLAN_CUTBS;
-    }
-    return FN_EXECUTION_PLAN_CUTBSD;
-}
+// UB budget shared by host tiling and kernel buffer layout. Keeping the slot
+// counts here makes a slot change fail at build time instead of silently
+// desynchronising the host byte-per-element estimate from the kernel.
+inline constexpr int32_t kRingSlotCnt = 5;
+inline constexpr int32_t kOutSlotCnt = 2;
+inline constexpr int32_t kMaxWidth = 4;
+inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 4;
+inline constexpr int32_t kElemBytes = 2;
+inline constexpr int32_t kBytesPerElem =
+    kRingSlotCnt * kElemBytes + kOutSlotCnt * kElemBytes + kCalcSlotCnt * static_cast<int32_t>(sizeof(float));
+// Compile-time update tile stride tiers. The update hot path keeps
+// const-folded offsets, so the stride is a tiling-key dimension rather than a
+// runtime value; host caps candidates at the widest tier fitting the UB budget
+// and then selects the narrowest tier that covers the chosen tile.
+inline constexpr int32_t kUpdateStrideTierCnt = 3;
+inline constexpr int32_t kUpdateStrideTiers[kUpdateStrideTierCnt] = {4096, 5120, 5376};
 
 struct CausalConv1dTilingData {
 
