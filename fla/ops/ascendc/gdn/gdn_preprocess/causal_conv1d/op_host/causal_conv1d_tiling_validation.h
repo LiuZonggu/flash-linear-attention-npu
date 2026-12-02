@@ -33,7 +33,10 @@ inline ge::graphStatus GetPlatformInfo(gert::TilingContext *context, uint64_t &u
 {
     fe::PlatFormInfos *platformInfoPtr = context->GetPlatformInfo();
     OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
-    coreNum = platformInfoPtr->GetCoreNum();
+    const platform_ascendc::PlatformAscendC ascendcPlatform(platformInfoPtr);
+    // The kernel is registered as KERNEL_TYPE_MIX_AIV_1_0 and only schedules AIV
+    // blocks, so the grid bound must come from the AIV count.
+    coreNum = ascendcPlatform.GetCoreNumAiv();
     if (coreNum == 0) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "coreNum", std::to_string(coreNum), "coreNum is 0");
         return ge::GRAPH_FAILED;
@@ -43,8 +46,7 @@ inline ge::graphStatus GetPlatformInfo(gert::TilingContext *context, uint64_t &u
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "ubSize", std::to_string(ubSize), "ubSize is 0");
         return ge::GRAPH_FAILED;
     }
-    libApiWorkspaceSize =
-        static_cast<uint64_t>(platform_ascendc::PlatformAscendC(platformInfoPtr).GetLibApiWorkSpaceSize());
+    libApiWorkspaceSize = static_cast<uint64_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
     return ge::GRAPH_SUCCESS;
 }
 

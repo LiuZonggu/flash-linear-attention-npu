@@ -654,16 +654,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ComputeFnRollingOutput(int32_t slotC
     LocalTensor<float> &currF = cl.currF;
     LocalTensor<T> ring = inBuf.Get<T>();
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-    const bool hasActivation = HasActivation();
-    if (hasActivation) {
-        ComputeFnRollingOutputRegbase<T, true>(ring[slotCurr * TileStep()], currF, state0F,
-                                               weightF[3 * TileStep()], baseDim);
-    } else {
-        ComputeFnRollingOutputRegbase<T, false>(ring[slotCurr * TileStep()], currF, state0F,
-                                                weightF[3 * TileStep()], baseDim);
-    }
-#else
     Cast(currF, ring[slotCurr * TileStep()], RoundMode::CAST_NONE, baseDim);
     PipeBarrier<PIPE_V>();
     MulAddDst(state0F, currF, weightF[3 * TileStep()], baseDim);
@@ -675,7 +665,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ComputeFnRollingOutput(int32_t slotC
         PipeBarrier<PIPE_V>();
         Silu(currF, state0F, baseDim);
     }
-#endif
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
@@ -694,11 +683,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::AdvanceFnLocalPartials(int32_t slotC
     LocalTensor<T> ring = inBuf.Get<T>();
     constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-    AdvanceFnLocalPartialsRegbase<T, kTemplateWidth>(ring[slotCurr * TileStep()],
-                                                     weightF[w0Idx * TileStep()], state0F, state1F, state2F,
-                                                     baseDim, TileStep());
-#else
     Cast(currF, ring[slotCurr * TileStep()], RoundMode::CAST_NONE, baseDim);
     PipeBarrier<PIPE_V>();
 
@@ -727,7 +711,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::AdvanceFnLocalPartials(int32_t slotC
         Mul(state2F, currF, weightF[w0Idx * TileStep()], baseDim);
         PipeBarrier<PIPE_V>();
     }
-#endif
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
@@ -1000,12 +983,8 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackFnState(int32_t seq, int32_
     const int32_t srcStride = (TileStep() - baseDim) * static_cast<int32_t>(sizeof(T)) / 32;
     constexpr int64_t elementsPerBlock = 32 / static_cast<int64_t>(sizeof(T));
     const int64_t dstStride = dstGap / elementsPerBlock;
-    bool canBatchStateWrite = historyCount > 1 && blockLen <= 65535 && srcStride <= 65535 && dstGap >= 0 &&
-                              dstGap % elementsPerBlock == 0 && dstStride <= 65535;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-
-    canBatchStateWrite = false;
-#endif
+    const bool canBatchStateWrite = historyCount > 1 && blockLen <= 65535 && srcStride <= 65535 && dstGap >= 0 &&
+                                    dstGap % elementsPerBlock == 0 && dstStride <= 65535;
     if (canBatchStateWrite) {
         const DataCopyParams copyParams{static_cast<uint16_t>(historyCount), static_cast<uint16_t>(blockLen),
                                         static_cast<uint16_t>(srcStride), static_cast<uint16_t>(dstStride)};
