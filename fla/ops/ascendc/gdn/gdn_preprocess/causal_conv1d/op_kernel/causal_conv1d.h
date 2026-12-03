@@ -138,6 +138,12 @@ protected:
                                                    int32_t dstSlot, int32_t channelStart, int32_t baseDim);
     __aicore__ inline void ProcessFnRollingToken(int32_t start, int32_t len, int32_t t, int32_t slotCurr,
                                                  int32_t channelStart, int32_t baseDim, int32_t dim);
+    __aicore__ inline void ProcessFnRollingTokenOut(int32_t start, int32_t t, int32_t slotCurr,
+                                                    int32_t outSlot, bool &outSlotDirty, int32_t channelStart,
+                                                    int32_t baseDim, int32_t dim);
+    __aicore__ inline void ProcessFnRollingTokenPair(int32_t start, int32_t t, int32_t slotA,
+                                                     int32_t outSlot, bool &outSlotDirty, int32_t channelStart,
+                                                     int32_t baseDim, int32_t dim);
     __aicore__ inline void RunSeqFnRolling(int32_t start, int32_t len, int32_t channelStart, int32_t baseDim,
                                            int32_t dim);
     __aicore__ inline void RunSeq(int32_t start, int32_t len, int32_t channelStart, int32_t baseDim, int32_t dim);
@@ -760,6 +766,93 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::CopyFnRollingInputBatch(int32_t star
     SetFlag<HardEvent::MTE2_V>(inputMte2ToVEvent_[dstSlot]);
 }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenOut(int32_t start, int32_t t,
+                                                                     int32_t slotCurr, int32_t outSlot,
+                                                                     bool &outSlotDirty, int32_t channelStart,
+                                                                     int32_t baseDim, int32_t dim)
+{
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
+    LocalTensor<float> &weightF = cl.weightF;
+    LocalTensor<float> &state2F = cl.biasF;
+    LocalTensor<float> &state1F = cl.accF;
+    LocalTensor<float> &state0F = cl.tmpF;
+    LocalTensor<T> ring = inBuf.Get<T>();
+    LocalTensor<T> outT = outBuf.Get<T>();
+    const bool hasActivation = HasActivation();
+    constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
+    LocalTensor<T> outSlotT = outT[2 * outSlot * TileStep()];
+    if (outSlotDirty) {
+        WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+        outSlotDirty = false;
+    }
+
+    if (hasActivation) {
+        ComputeFnRollingTokenRegbase<T, kTemplateWidth, true>(
+            ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, outSlotT, baseDim,
+            TileStep());
+    } else {
+        ComputeFnRollingTokenRegbase<T, kTemplateWidth, false>(
+            ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, outSlotT, baseDim,
+            TileStep());
+    }
+    PipeBarrier<PIPE_V>();
+
+    SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+    WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+    WriteFnOutput(outSlotT, start + t, channelStart, baseDim, dim);
+    SetFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+    outSlotDirty = true;
+}
+
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingTokenPair(int32_t start, int32_t t,
+                                                                      int32_t slotA, int32_t outSlot,
+                                                                      bool &outSlotDirty, int32_t channelStart,
+                                                                      int32_t baseDim, int32_t dim)
+{
+    auto cl = CalcBufLayout::FromCalcBuf(calcBuf, TileStep());
+    LocalTensor<float> &weightF = cl.weightF;
+    LocalTensor<float> &state2F = cl.biasF;
+    LocalTensor<float> &state1F = cl.accF;
+    LocalTensor<float> &state0F = cl.tmpF;
+    LocalTensor<T> ring = inBuf.Get<T>();
+    LocalTensor<T> outT = outBuf.Get<T>();
+    const bool hasActivation = HasActivation();
+    constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
+    LocalTensor<T> outA = outT[2 * outSlot * TileStep()];
+    LocalTensor<T> outB = outT[(2 * outSlot + 1) * TileStep()];
+    if (outSlotDirty) {
+        WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+        outSlotDirty = false;
+    }
+
+    if (hasActivation) {
+        ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, true>(
+            ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F,
+            state2F, outA, outB, baseDim, TileStep());
+    } else {
+        ComputeFnRollingTokenPairRegbase<T, kTemplateWidth, false>(
+            ring[slotA * TileStep()], ring[(slotA + 1) * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F,
+            state2F, outA, outB, baseDim, TileStep());
+    }
+    PipeBarrier<PIPE_V>();
+
+    SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+    WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+    if (tilingData_->headNum <= 0 && baseDim == dim) {
+        const int64_t outOffset = static_cast<int64_t>(start + t) * dim + channelStart;
+        DataCopy(yGm[outOffset], outA, 2 * baseDim);
+    } else {
+        WriteFnOutput(outA, start + t, channelStart, baseDim, dim);
+        WriteFnOutput(outB, start + t + 1, channelStart, baseDim, dim);
+    }
+    SetFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+    outSlotDirty = true;
+}
+#endif
+
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingToken(int32_t start, int32_t len, int32_t t,
                                                                   int32_t slotCurr, int32_t channelStart,
@@ -785,19 +878,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingToken(int32_t start,
         WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
     }
 
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
-    constexpr int32_t w0Idx = MAX_WIDTH - kTemplateWidth;
-    if (hasActivation) {
-        ComputeFnRollingTokenRegbase<T, kTemplateWidth, true>(
-            ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, outSlotT,
-            baseDim, TileStep());
-    } else {
-        ComputeFnRollingTokenRegbase<T, kTemplateWidth, false>(
-            ring[slotCurr * TileStep()], weightF[w0Idx * TileStep()], state0F, state1F, state2F, outSlotT,
-            baseDim, TileStep());
-    }
-    PipeBarrier<PIPE_V>();
-#else
     if constexpr (IsSameType<T, float>::value) {
         if (hasActivation) {
             DataCopy(outSlotT, currF, baseDim);
@@ -814,7 +894,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessFnRollingToken(int32_t start,
 
     AdvanceFnLocalPartials(slotCurr, baseDim);
     PipeBarrier<PIPE_V>();
-#endif
 
     SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
 
@@ -846,6 +925,9 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
 
     int32_t nextToken = 1;
     int32_t currentPairSlot = kPairSlot0;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+    bool outSlotDirty[2] = {false, false};
+#endif
     if (nextToken < len) {
 
         SetFlag<HardEvent::V_MTE2>(rollingPairVToMte2Event_[0]);
@@ -854,7 +936,11 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
         nextToken += tokenCount;
     }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+    ProcessFnRollingTokenOut(start, 0, slot0, 0, outSlotDirty[0], channelStart, baseDim, dim);
+#else
     ProcessFnRollingToken(start, len, 0, slot0, channelStart, baseDim, dim);
+#endif
     if (nextToken < len) {
 
         SetFlag<HardEvent::V_MTE2>(rollingPairVToMte2Event_[1]);
@@ -872,9 +958,21 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
             nextToken += nextTokenCount;
         }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+        const int32_t pairIdx = (t - 1) / 2;
+        const int32_t outSlot = (pairIdx + 1) & 1;
+        if (tokenCount == 2) {
+            ProcessFnRollingTokenPair(start, t, currentPairSlot, outSlot, outSlotDirty[outSlot], channelStart,
+                                      baseDim, dim);
+        } else {
+            ProcessFnRollingTokenOut(start, t, currentPairSlot, outSlot, outSlotDirty[outSlot], channelStart,
+                                     baseDim, dim);
+        }
+#else
         for (int32_t i = 0; i < tokenCount; ++i) {
             ProcessFnRollingToken(start, len, t + i, currentPairSlot + i, channelStart, baseDim, dim);
         }
+#endif
 
         if (nextToken < len) {
 
@@ -885,6 +983,13 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
         t += tokenCount;
         currentPairSlot = nextPairSlot;
     }
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+    for (int32_t s = 0; s < 2; ++s) {
+        if (outSlotDirty[s]) {
+            WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[s]);
+        }
+    }
+#endif
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>

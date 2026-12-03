@@ -56,6 +56,8 @@ struct CalcBufLayout {
         layout.biasF = calc[MAX_WIDTH * tileStep];
         layout.accF = layout.biasF[tileStep];
         layout.tmpF = layout.accF[tileStep];
+        // RegBase archs never read currF: its slot pays for the 2 extra output
+        // slots (see kCalcSlotCnt in causal_conv1d_tiling_data.h).
         layout.currF = layout.tmpF[tileStep];
         return layout;
     }

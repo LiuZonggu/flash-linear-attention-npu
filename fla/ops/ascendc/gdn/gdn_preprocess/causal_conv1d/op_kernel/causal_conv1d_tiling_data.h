@@ -20,13 +20,24 @@
 // UB budget shared by host tiling and kernel buffer layout. Keeping the slot
 // counts here makes a slot change fail at build time instead of silently
 // desynchronising the host byte-per-element estimate from the kernel.
-inline constexpr int32_t kRingSlotCnt = 5;
-inline constexpr int32_t kOutSlotCnt = 2;
 inline constexpr int32_t kMaxWidth = 4;
-inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 4;
 inline constexpr int32_t kElemBytes = 2;
-inline constexpr int32_t kBytesPerElem =
-    kRingSlotCnt * kElemBytes + kOutSlotCnt * kElemBytes + kCalcSlotCnt * static_cast<int32_t>(sizeof(float));
+inline constexpr int32_t kRingSlotCnt = 5;
+// RegBase archs spend the dead currF float slot on two more output slots so a
+// token pair writes a ping-pong buffer while MTE3 drains; the measured deeper
+// input prefetch variant (3 pair buffers, 2 out slots) regressed 16-33%, see
+// docs/fn-hotloop-perf.md. Arch32 keeps the legacy 2-slot/currF layout.
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201)
+inline constexpr int32_t kOutSlotCnt = 4;
+inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 3;
+#else
+inline constexpr int32_t kOutSlotCnt = 2;
+inline constexpr int32_t kCalcSlotCnt = kMaxWidth + 4;
+#endif
+inline constexpr int32_t kBytesPerElem = 46;
+static_assert(kRingSlotCnt * kElemBytes + kOutSlotCnt * kElemBytes +
+                      kCalcSlotCnt * static_cast<int32_t>(sizeof(float)) == kBytesPerElem,
+                  "kernel UB layout must match the host 46 B/elem budget");
 // Compile-time update tile stride tiers. The update hot path keeps
 // const-folded offsets, so the stride is a tiling-key dimension rather than a
 // runtime value; host caps candidates at the widest tier fitting the UB budget
