@@ -314,6 +314,33 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(context->GetNodeName(), "validation", "invalid", "dim alignment validation failed");
         return ge::GRAPH_FAILED;
     }
+
+    const int64_t xRank = xShape.GetDimNum();
+    int64_t xTokenStride = dim;
+    const auto *xStride = context->GetInputStride(X_INDEX);
+    if ((xStride != nullptr) && (xStride->GetDimNum() == static_cast<size_t>(xRank))) {
+        const int64_t innerStride = xStride->GetStride(static_cast<size_t>(xRank - 1));
+        const int64_t rowStride =
+            (xRank == 3) ? xStride->GetStride(1) : xStride->GetStride(0);
+        if ((innerStride != 1) || (rowStride < dim) || (rowStride % DIM_ALIGN_ELEMS != 0)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "x", std::to_string(rowStride),
+                "x requires a contiguous dim axis and a 32B-aligned row stride >= dim");
+            return ge::GRAPH_FAILED;
+        }
+        if ((xRank == 3) && (batch > 1) && (xStride->GetStride(0) != seqLen * rowStride)) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "x",
+                std::to_string(xStride->GetStride(0)), "3D x requires batch stride == seqlen * row stride");
+            return ge::GRAPH_FAILED;
+        }
+        xTokenStride = rowStride;
+    }
+    if (xTokenStride > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "x", std::to_string(xTokenStride),
+            "x row stride exceeds int32 range");
+        return ge::GRAPH_FAILED;
+    }
+    tiling.xTokenStride = static_cast<int32_t>(xTokenStride);
+
     if (tiling.headNum > 0) {
         if (isDecodeMode) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "headNum", std::to_string(tiling.headNum), "headNum > 0 is only supported when runMode=0");
@@ -510,7 +537,7 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
     }
     }
     if (isDecodeMode && inputMode == 0) {
-        tiling.maxQueryLen = attrInfo.maxQueryLen;
+        tiling.maxQueryLen = static_cast<int32_t>(attrInfo.maxQueryLen);
         if (qslDataVisible) {
             if (attrInfo.maxQueryLen >= 0 && attrInfo.maxQueryLen < observedMaxQueryLen) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(context->GetNodeName(), "max_query_len", std::to_string(attrInfo.maxQueryLen),
@@ -520,7 +547,7 @@ inline ge::graphStatus GetShapeDtypeInfo(gert::TilingContext *context, const Cau
             // Preserve raw callers that omit the new attr when deprecated host
             // metadata exposes the exact upper bound at tiling time.
             if (tiling.maxQueryLen < 0) {
-                tiling.maxQueryLen = observedMaxQueryLen;
+                tiling.maxQueryLen = static_cast<int32_t>(observedMaxQueryLen);
             }
         }
     }

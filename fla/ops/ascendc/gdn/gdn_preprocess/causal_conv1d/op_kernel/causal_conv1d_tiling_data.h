@@ -85,7 +85,10 @@ struct CausalConv1dTilingData {
 
     int64_t hasNullBlock;
     int64_t nullBlockId;
-    int64_t maxQueryLen;
+    // Kept in maxQueryLen's existing 8-byte slot (both fit int32) so adding
+    // the x row stride does not grow the struct or shift any field offset.
+    int32_t maxQueryLen;
+    int32_t xTokenStride;
 
 };
 #endif
